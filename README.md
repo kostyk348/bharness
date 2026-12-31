@@ -2,9 +2,7 @@
 
 <p align="center"><img src="docs/banner.svg" alt="bharness" width="100%"></p>
 
-<p align="center"><img src="docs/badge-blood.svg" alt="Blood 0.0.28"> <img src="docs/badge-version.svg" alt="version 0.1.0"> <img src="docs/badge-license.svg" alt="MITPA-1.3"> <img src="docs/badge-deps.svg" alt="pkg/toml"> <img src="docs/badge-tests.svg" alt="tests green"></p>
-
-<p align="center"><img src="docs/deck.svg" alt="bharness deck" width="100%"></p>
+<p align="center"><img src="docs/badge-blood.svg" alt="Blood 0.0.28"> <img src="docs/badge-version.svg" alt="version 0.1.0"> <img src="docs/badge-license.svg" alt="MIT"> <img src="docs/badge-deps.svg" alt="pkg/toml"> <img src="docs/badge-tests.svg" alt="tests green"></p>
 
 # bharness
 
@@ -103,4 +101,4 @@ Built for the tadd terminal daemon (`kostyk348/tadd`) and the Blood toolbox of t
 
 ## License
 
-MITPA-1.3 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Canonical text: https://github.com/kostyk348/MITPA
+MIT — see [LICENSE](LICENSE).
