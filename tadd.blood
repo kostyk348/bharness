@@ -1,0 +1,356 @@
+/// tadd client for bharness: Unix-socket JSON-RPC with typed params/payloads.
+/// The harness owns one session per scenario run: it creates it with the OSC 133 shell
+/// integration, runs every step inside a command block and kills the session at the end.
+namespace bharness
+
+pub fn default_sock() -> str needs { std.sys.Env, std.os.Libc } {
+    match std.sys.Env.var("TADD_SOCK") {
+        .Some(v) => if v.is_empty() { discover() } else { v.trim() },
+        .None => discover(),
+    }
+}
+
+fn can_connect(path: str) -> bool needs { std.os.Libc } {
+    let r: Result<Conn, Fail> = try {
+        .Ok(Conn { fd: std.os.unix_connect(path)? })
+    } catch {
+        std.os.Errno { .. } => .Err(fail_msg("no socket")),
+    }
+    match r {
+        .Ok(conn) => {
+            close(move conn)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+fn discover() -> str needs { std.sys.Env, std.os.Libc } {
+    match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(d) => if !d.is_empty() {
+            let p: str = std.path.join(d.trim(), "tadd/tadd.sock")
+            if can_connect(p.clone()) { return p }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if !h.is_empty() {
+            let p: str = std.path.join(h.trim(), ".local/share/tadd/tadd.sock")
+            if can_connect(p.clone()) { return p }
+        },
+        .None => (),
+    }
+    let uid: u32 = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => 0u32,
+    }
+    "/tmp/tadd-${uid}/tadd.sock"
+}
+
+/// One connection to the tadd daemon.
+pub struct Conn {
+    pub fd: std.os.Fd,
+}
+
+pub fn connect(sock: str) -> Result<Conn, Fail> needs { std.os.Libc } {
+    try {
+        .Ok(Conn { fd: std.os.unix_connect(sock)? })
+    } catch {
+        std.os.Errno { code } => {
+            let e = std.os.Errno { code: code }
+            .Err(fail_msg("cannot connect to tadd at $sock: ${e.message()} (is the tadd daemon running?)"))
+        }
+    }
+}
+
+pub fn close(move conn: Conn) needs { std.os.Libc } {
+    let Conn { fd } = conn
+    std.os.close_quiet(move fd)
+}
+
+fn response_id_is(line: str, id: u64) -> bool {
+    try {
+        let c = std.json.Cursor.new(line)
+        let got: Option<u64> = c.opt_u64("id")?
+        match got {
+            .Some(v) => v == id,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+fn take_lines(acc: std.bytes.Bytes) -> (Vec<str>, std.bytes.Bytes) {
+    let lines = Vec.new<str>()
+    let rest = std.bytes.Bytes.new()
+    let view: [u8] = acc.view_of()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i] == 10u8 {
+            let text = std.text.from_utf8_slice(view[start..i]) ?? ""
+            lines.push(text.trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < view.len() {
+        rest.push_bytes(view[start..view.len()])
+    }
+    (lines, rest)
+}
+
+/// Send one request (`method` + params JSON) and return the raw `data` JSON text.
+pub fn call(conn: Conn, method: str, params: str) -> Result<str, Fail> needs { std.os.Libc } {
+    let line = "{\"id\":1,\"method\":"
+    line.push(std.json.encode(method))
+    line.push(",\"params\":")
+    line.push(params)
+    line.push("}\n")
+    try {
+        std.os.send_all(conn.fd, line)?
+    } catch {
+        std.os.Errno { .. } => { return .Err(fail_msg("cannot write to the tadd daemon")) }
+    }
+    let buf: [u8; 65536] = [0u8; 65536]
+    let acc = std.bytes.Bytes.new()
+    let rounds: u64 = 0
+    while rounds < 100_000 {
+        rounds += 1
+        let got: u64 = try {
+            std.os.recv(conn.fd, mut buf)?
+        } catch {
+            std.os.Errno { .. } => { return .Err(fail_msg("cannot read from the tadd daemon")) }
+        }
+        if got == 0 {
+            return .Err(fail_msg("tadd daemon closed the connection"))
+        }
+        acc.push_bytes(buf[0..got])
+        let (lines, rest) = take_lines(acc)
+        acc = rest
+        for ln in lines {
+            if !ln.is_empty() && response_id_is(ln, 1) {
+                return unwrap_response(ln)
+            }
+        }
+    }
+    .Err(fail_msg("no response from the tadd daemon"))
+}
+
+fn unwrap_response(line: str) -> Result<str, Fail> {
+    try {
+        let c = std.json.Cursor.new(line)
+        let ok: bool = c.opt_bool("ok")? ?? false
+        if !ok {
+            let msg: str = c.opt_str("error")? ?? "unknown error"
+            return .Err(fail_msg(msg.clone()))
+        }
+        let data: Option<std.json.Cursor> = c.opt_field("data")?
+        match data {
+            .Some(d) => {
+                let raw: [u8] = d.raw()?
+                .Ok(std.text.from_utf8_slice(raw)?)
+            }
+            .None => .Ok("null"),
+        }
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("tadd sent invalid JSON")),
+        std.Malformed { .. } => .Err(fail_msg("tadd sent invalid UTF-8")),
+    }
+}
+
+// ---------------------------------------------------------------- typed params and payloads
+
+@derive(std.Json)
+struct Empty {}
+
+@derive(std.Json)
+struct SessionRef {
+    pub session: str,
+}
+
+@derive(std.Json)
+struct NewSessionParams {
+    pub name: str,
+    @std.Json(omit_empty: true) pub cols: Option<u64>,
+    @std.Json(omit_empty: true) pub rows: Option<u64>,
+    @std.Json(omit_empty: true) pub argv: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+struct SessionParams {
+    pub session: str,
+    @std.Json(omit_empty: true) pub pane: Option<u64>,
+    @std.Json(omit_empty: true) pub limit: Option<u64>,
+}
+
+@derive(std.Json)
+struct InputParams {
+    pub session: str,
+    pub pane: u64,
+    pub data: Vec<u8>,
+}
+
+@derive(std.Json)
+struct BlockGetParams {
+    pub session: str,
+    pub id: str,
+}
+
+@derive(std.Json)
+pub struct BlockRow {
+    pub id: str,
+    pub pane: u64 = 0,
+    pub cmd: str = "",
+    pub exit_code: Option<i64>,
+    pub duration_ms: Option<u64>,
+    pub running: bool = false,
+    pub output_lines: u64 = 0,
+}
+
+@derive(std.Json)
+struct BlocksResult {
+    pub blocks: Vec<BlockRow>,
+    pub total: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct BlockDetail {
+    pub id: str,
+    pub pane: u64 = 0,
+    pub cmd: str = "",
+    pub exit_code: Option<i64>,
+    pub duration_ms: Option<u64>,
+    pub running: bool = false,
+    pub output_lines: u64 = 0,
+    pub output: Option<str>,
+}
+
+fn decode<T: std.Json>(data: str) -> Result<T, Fail> {
+    try {
+        .Ok(std.json.decode<T>(data)?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("tadd sent an unexpected payload")),
+    }
+}
+
+pub fn ping(conn: Conn) -> Result<str, Fail> needs { std.os.Libc } {
+    call(conn, "ping", std.json.encode(Empty {}))
+}
+
+pub fn kill_session(conn: Conn, session: str) -> Result<str, Fail> needs { std.os.Libc } {
+    call(conn, "session.kill", std.json.encode(SessionRef { session: session.clone() }))
+}
+
+pub fn new_session(conn: Conn, session: str, cols: u64, rows: u64, argv: Vec<str>) -> Result<str, Fail> needs { std.os.Libc } {
+    let p = NewSessionParams { name: session.clone(), cols: .Some(cols), rows: .Some(rows), argv: .Some(argv.clone()) }
+    call(conn, "session.new", std.json.encode(p))
+}
+
+pub fn blocks(conn: Conn, session: str, pane: Option<u64>, limit: Option<u64>) -> Result<Vec<BlockRow>, Fail> needs { std.os.Libc } {
+    let p = SessionParams { session: session.clone(), pane: pane, limit: limit }
+    match call(conn, "blocks.list", std.json.encode(p)) {
+        .Ok(data) => match decode<BlocksResult>(data) {
+            .Ok(l) => .Ok(l.blocks),
+            .Err(e) => .Err(e),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn block(conn: Conn, session: str, id: str) -> Result<BlockDetail, Fail> needs { std.os.Libc } {
+    let p = BlockGetParams { session: session.clone(), id: id.clone() }
+    match call(conn, "block.get", std.json.encode(p)) {
+        .Ok(data) => decode<BlockDetail>(data),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn input(conn: Conn, session: str, pane: u64, text: str, enter: bool) -> Result<str, Fail> needs { std.os.Libc } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let data: Vec<u8> = if enter {
+        let d = bytes
+        d.push(13u8)
+        d
+    } else {
+        bytes
+    }
+    let p = InputParams { session: session.clone(), pane: pane, data: data }
+    call(conn, "input", std.json.encode(p))
+}
+
+/// The prompt block waiting for input: `running == true` and an empty `cmd`.
+fn prompt_block(conn: Conn, session: str, pane: u64) -> Result<Option<str>, Fail> needs { std.os.Libc } {
+    match blocks(conn, session, .Some(pane), .Some(5u64)) {
+        .Ok(rows) => {
+            for r in rows {
+                if r.running && r.cmd.is_empty() {
+                    return .Ok(.Some(r.id.clone()))
+                }
+            }
+            .Ok(.None)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Wait until the new session shows a waiting prompt block (the OSC 133 shell is ready).
+pub fn wait_prompt(conn: Conn, session: str, pane: u64, timeout_ms: u64) -> Result<(), Fail> needs { std.os.Libc, std.sys.Clock } {
+    let start: u64 = std.perf.now_ns()
+    loop {
+        let pb: Option<str> = prompt_block(conn, session.clone(), pane)?
+        if pb is .Some(_) {
+            return .Ok(())
+        }
+        let now: u64 = std.perf.now_ns()
+        if (now - start) / 1_000_000u64 >= timeout_ms {
+            return .Err(fail_msg("session '$session' has no OSC 133 prompt after ${timeout_ms} ms (is the shell rcfile sourcing tadd.bash?)"))
+        }
+        std.time.sleep(std.time.millis(25))
+    }
+}
+
+/// Run one command in the session's pane 0: send the line, wait for its block to close.
+pub fn run_step(conn: Conn, session: str, pane: u64, cmd: str, timeout_ms: u64) -> Result<BlockDetail, Fail> needs { std.os.Libc, std.sys.Clock } {
+    let bid: str = match prompt_block(conn, session, pane) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => {
+            return .Err(fail_msg("session '$session' pane $pane has no waiting prompt block"))
+        }
+        .Err(e) => { return .Err(e) }
+    }
+    match input(conn, session, pane, cmd, true) {
+        .Ok(_) => (),
+        .Err(e) => { return .Err(e) }
+    }
+    let start: u64 = std.perf.now_ns()
+    loop {
+        std.time.sleep(std.time.millis(20))
+        match block(conn, session, bid) {
+            .Ok(d) => if !d.running {
+                return .Ok(d)
+            },
+            .Err(e) => { return .Err(e) }
+        }
+        let now: u64 = std.perf.now_ns()
+        if (now - start) / 1_000_000u64 >= timeout_ms {
+            return .Err(fail_msg("timed out after ${timeout_ms} ms waiting for block ${bid} (cmd: ${cmd})"))
+        }
+    }
+}
+
+test "typed params encode as the daemon expects" {
+    let p = NewSessionParams { name: "hx".clone(), cols: .Some(100), rows: .Some(30), argv: .Some(["bash".clone()].to_vec()) }
+    assert std.json.encode(p) == "{\"name\":\"hx\",\"cols\":100,\"rows\":30,\"argv\":[\"bash\"]}"
+    let s = SessionParams { session: "hx".clone(), pane: .None, limit: .Some(5u64) }
+    assert std.json.encode(s) == "{\"session\":\"hx\",\"limit\":5}"
+}
+
+test "BlockDetail decodes a finished block" {
+    let d: BlockDetail = std.json.decode<BlockDetail>("{\"id\":\"p0-b1\",\"pane\":0,\"cmd\":\"echo hi\",\"exit_code\":0,\"duration_ms\":12,\"running\":false,\"output_lines\":1,\"output\":\"hi\\n\"}")?
+    assert d.cmd == "echo hi"
+    assert d.exit_code == .Some(0)
+    assert d.output == .Some("hi\n")
+    assert !d.running
+}

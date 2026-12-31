@@ -1,0 +1,30 @@
+# Basic bharness scenario: every step must pass.
+name = "basic"
+session = "bharness-smoke"
+cols = 100
+rows = 30
+timeout_ms = 15000
+
+[[step]]
+name = "echo prints"
+cmd = "echo bharness-hello"
+exit = 0
+contains = "bharness-hello"
+not_contains = "bharness-boom"
+
+[[step]]
+name = "false exits 1"
+cmd = "false"
+exit = 1
+
+[[step]]
+name = "exit code 7 is preserved"
+cmd = "sh -c 'exit 7'"
+exit = 7
+not_contains = ["error", "segfault"]
+
+[[step]]
+name = "working directory and env"
+cmd = "pwd; echo step-$((6*7))"
+exit = 0
+contains = ["/", "step-42"]

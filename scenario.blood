@@ -1,0 +1,312 @@
+/// bharness scenario model: TOML scenarios (`[[step]]` entries) parsed with pkg/toml,
+/// step assertions and the text report.
+namespace bharness
+
+/// An error message carried in `Result<_, Fail>`.
+@derive(std.Eq)
+pub struct Fail {
+    pub message: str,
+}
+
+pub fn fail_msg(m: str) -> Fail {
+    Fail { message: m.clone() }
+}
+
+/// One command step of a scenario.
+pub struct Step {
+    pub name: str,
+    pub cmd: str,
+    /// Expected exit code of the command (None: not checked).
+    pub expect_exit: Option<i64>,
+    /// Substrings that must appear in the block output.
+    pub contains: Vec<str>,
+    /// Substrings that must not appear in the block output.
+    pub not_contains: Vec<str>,
+    /// Per-step wait budget in milliseconds (0: use the scenario default).
+    pub timeout_ms: u64,
+}
+
+/// A parsed scenario file.
+pub struct Scenario {
+    pub name: str,
+    pub session: str,
+    pub cols: u64,
+    pub rows: u64,
+    pub timeout_ms: u64,
+    pub steps: Vec<Step>,
+}
+
+/// Result of one executed step.
+pub struct StepResult {
+    pub name: str,
+    pub ok: bool,
+    pub failures: Vec<str>,
+    pub exit_code: i64,
+    pub duration_ms: u64,
+    pub output: str,
+}
+
+fn to_u64(x: i64) -> u64 {
+    if x < 0i64 {
+        0u64
+    } else {
+        x.to_u64()
+    }
+}
+
+/// A TOML value as a list of strings: a string is one item, an array keeps its string items.
+fn str_list(step: toml.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match step.get(key.clone()) {
+        .Some(v) => match v {
+            .Str { v: s } => out.push(s.clone()),
+            .Array { items } => {
+                for it in items {
+                    match it {
+                        .Str { v: s } => out.push(s.clone()),
+                        _ => (),
+                    }
+                }
+            }
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Parse a scenario TOML text into a `Scenario`.
+pub fn parse_scenario(text: str) -> Result<Scenario, Fail> {
+    let doc_r: Result<toml.Value, Fail> = try {
+        .Ok(toml.parse(text)?)
+    } catch {
+        toml.Error { line, col, msg, .. } => .Err(fail_msg("scenario TOML error at ${line}:${col}: ${msg}")),
+    }
+    let doc: toml.Value = match doc_r {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let name: str = doc.get_str("name") ?? ""
+    if name.is_empty() {
+        return .Err(fail_msg("scenario needs a name"))
+    }
+    let session: str = doc.get_str("session") ?? "bharness"
+    let cols: u64 = to_u64(doc.get_int("cols") ?? 120i64)
+    let rows: u64 = to_u64(doc.get_int("rows") ?? 32i64)
+    let timeout_ms: u64 = to_u64(doc.get_int("timeout_ms") ?? 15_000i64)
+    let steps = Vec.new<Step>()
+    match doc.get_array("step") {
+        .Some(items) => {
+            let idx: u64 = 0u64
+            for item in items {
+                let cmd: str = item.get_str("cmd") ?? ""
+                if cmd.is_empty() {
+                    return .Err(fail_msg("step ${idx} has no cmd"))
+                }
+                let sname: str = item.get_str("name") ?? "step ${idx}"
+                steps.push(Step {
+                    name: sname,
+                    cmd: cmd,
+                    expect_exit: item.get_int("exit"),
+                    contains: str_list(item.clone(), "contains"),
+                    not_contains: str_list(item.clone(), "not_contains"),
+                    timeout_ms: to_u64(item.get_int("timeout_ms") ?? 0i64),
+                })
+                idx += 1u64
+            }
+        }
+        .None => (),
+    }
+    if steps.len() == 0u64 {
+        return .Err(fail_msg("scenario '$name' has no [[step]] entries"))
+    }
+    .Ok(Scenario {
+        name: name,
+        session: session,
+        cols: cols,
+        rows: rows,
+        timeout_ms: timeout_ms,
+        steps: steps,
+    })
+}
+
+/// Check one step's output and exit code against its expectations.
+pub fn check_step(step: Step, output: str, exit_code: i64, duration_ms: u64) -> StepResult {
+    let failures = Vec.new<str>()
+    match step.expect_exit {
+        .Some(want) => if want != exit_code {
+            failures.push("exit code ${exit_code}, expected ${want}")
+        },
+        .None => (),
+    }
+    for needle in step.contains {
+        if !std.text.contains(output.clone(), needle.clone()) {
+            failures.push("output does not contain \"${needle}\"")
+        }
+    }
+    for needle in step.not_contains {
+        if std.text.contains(output.clone(), needle.clone()) {
+            failures.push("output unexpectedly contains \"${needle}\"")
+        }
+    }
+    StepResult {
+        name: step.name.clone(),
+        ok: failures.len() == 0u64,
+        failures: failures,
+        exit_code: exit_code,
+        duration_ms: duration_ms,
+        output: output.clone(),
+    }
+}
+
+/// Text report: one line per step, then `N/M steps passed`.
+pub fn render_report(scenario: Scenario, results: Vec<StepResult>) -> str {
+    let out = "bharness: ${scenario.name}\n"
+    let passed: u64 = 0u64
+    for r in results {
+        if r.ok {
+            passed += 1u64
+            out.push("ok   ${r.name} (${r.duration_ms} ms)\n")
+        } else {
+            out.push("FAIL ${r.name} (exit ${r.exit_code}, ${r.duration_ms} ms)\n")
+            for f in r.failures {
+                out.push("       ${f}\n")
+            }
+        }
+    }
+    out.push("${passed}/${results.len()} steps passed\n")
+    out
+}
+
+/// JSON report: `{"scenario":..., "passed":N, "total":M, "steps":[{name, ok, exit_code, duration_ms, failures}]}`.
+pub fn render_json(scenario: Scenario, results: Vec<StepResult>) -> str {
+    let passed: u64 = 0u64
+    for r in results {
+        if r.ok {
+            passed += 1u64
+        }
+    }
+    let out = "{\"scenario\":"
+    out.push(std.json.encode(scenario.name.clone()))
+    out.push(",\"passed\":${passed},\"total\":${results.len()},\"steps\":[")
+    let first: bool = true
+    for r in results {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"name\":")
+        out.push(std.json.encode(r.name.clone()))
+        out.push(",\"ok\":${r.ok},\"exit_code\":${r.exit_code},\"duration_ms\":${r.duration_ms},\"failures\":[")
+        let ffirst: bool = true
+        for f in r.failures {
+            if !ffirst {
+                out.push(",")
+            }
+            ffirst = false
+            out.push(std.json.encode(f))
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    out
+}
+
+test "parse_scenario reads a two-step scenario" {
+    let text = """
+name = "demo"
+session = "hx"
+cols = 100
+rows = 30
+timeout_ms = 9000
+
+[[step]]
+name = "echo"
+cmd = "echo hello"
+exit = 0
+contains = "hello"
+not_contains = ["boom", "error"]
+
+[[step]]
+cmd = "false"
+exit = 1
+timeout_ms = 3000
+"""
+    let s: Scenario = parse_scenario(text)?
+    assert s.name == "demo"
+    assert s.session == "hx"
+    assert s.cols == 100u64
+    assert s.rows == 30u64
+    assert s.timeout_ms == 9000u64
+    assert s.steps.len() == 2u64
+    assert s.steps[0].name == "echo"
+    assert s.steps[0].expect_exit == .Some(0)
+    assert s.steps[0].contains.len() == 1u64
+    assert s.steps[0].not_contains.len() == 2u64
+    assert s.steps[1].name == "step 1"
+    assert s.steps[1].expect_exit == .Some(1)
+    assert s.steps[1].timeout_ms == 3000u64
+}
+
+test "parse_scenario rejects broken scenarios" {
+    match parse_scenario("name = \"x\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(e.message, "no [[step]]"),
+    }
+    match parse_scenario("[[step]]\ncmd = \"echo hi\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(e.message, "needs a name"),
+    }
+    match parse_scenario("name = \"x\"\n[[step]]\nname = \"no cmd\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(e.message, "step 0 has no cmd"),
+    }
+    match parse_scenario("name = [broken") {
+        .Ok(_) => assert false,
+        .Err(e) => assert std.text.contains(e.message, "TOML error"),
+    }
+}
+
+test "check_step reports exit, missing and unexpected text" {
+    let step = Step {
+        name: "s".clone(),
+        cmd: "cmd".clone(),
+        expect_exit: .Some(0),
+        contains: ["hello".clone(), "world".clone()].to_vec(),
+        not_contains: ["boom".clone()].to_vec(),
+        timeout_ms: 0u64,
+    }
+    let good: StepResult = check_step(step.clone(), "hello world\n".clone(), 0i64, 12u64)
+    assert good.ok
+    let bad: StepResult = check_step(step, "hello boom\n".clone(), 2i64, 5u64)
+    assert !bad.ok
+    assert bad.failures.len() == 3u64
+    let joined: str = std.text.join(bad.failures, "\n")
+    assert std.text.contains(joined, "exit code 2, expected 0")
+    assert std.text.contains(joined, "does not contain \"world\"")
+    assert std.text.contains(joined, "unexpectedly contains \"boom\"")
+}
+
+test "render_report and render_json agree on counts" {
+    let scenario = Scenario {
+        name: "demo".clone(),
+        session: "bharness".clone(),
+        cols: 120u64,
+        rows: 32u64,
+        timeout_ms: 15_000u64,
+        steps: Vec.new<Step>(),
+    }
+    let results = [
+        StepResult { name: "a".clone(), ok: true, failures: Vec.new<str>(), exit_code: 0i64, duration_ms: 10u64, output: "".clone() },
+        StepResult { name: "b".clone(), ok: false, failures: ["boom".clone()].to_vec(), exit_code: 1i64, duration_ms: 20u64, output: "".clone() },
+    ].to_vec()
+    let text: str = render_report(scenario.clone(), results.clone())
+    assert std.text.contains(text, "ok   a (10 ms)")
+    assert std.text.contains(text, "FAIL b (exit 1, 20 ms)")
+    assert std.text.contains(text, "       boom")
+    assert std.text.contains(text, "1/2 steps passed")
+    let json: str = render_json(scenario, results)
+    assert std.text.contains(json, "\"scenario\":\"demo\"")
+    assert std.text.contains(json, "\"passed\":1,\"total\":2")
+    assert std.text.contains(json, "\"name\":\"b\",\"ok\":false,\"exit_code\":1")
+}

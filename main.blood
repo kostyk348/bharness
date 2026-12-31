@@ -1,0 +1,293 @@
+/// bharness — TOML scenario test runner for tadd terminal sessions (OSC 133 command blocks).
+/// Each run creates its own tadd session, executes every `[[step]]`, checks exit code and
+/// output, prints a text/JSON report and exits 0 (all passed) or 1 (failures).
+namespace bharness
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+bharness — TOML scenario runner for tadd terminal sessions
+
+Usage:
+  bharness run FILE.toml [--sock PATH] [--tadd-bash PATH] [--json] [--keep]
+  bharness check FILE.toml
+  bharness help | --version
+
+Scenario (TOML):
+  name = "smoke"
+  session = "bharness"      # tadd session name (killed and recreated per run)
+  cols = 120
+  rows = 32
+  timeout_ms = 15000
+
+  [[step]]
+  name = "echo prints"
+  cmd = "echo hello"
+  exit = 0                  # expected exit code (optional)
+  contains = "hello"        # string or array of substrings that must appear
+  not_contains = ["boom"]   # string or array of substrings that must not appear
+  timeout_ms = 5000         # per-step budget (optional)
+
+Options:
+  --sock PATH        tadd daemon socket (default $$TADD_SOCK or the standard tadd paths)
+  --tadd-bash PATH   tadd shell integration (default $$TADD_BASH or ~/.local/opt/tadd/tadd.bash)
+  --json             print a JSON report instead of text
+  --keep             keep the session after the run (default: kill it)
+"""
+
+struct Opts {
+    cmd: str,
+    file: str,
+    sock: str,
+    tadd_bash: str,
+    json: bool,
+    keep: bool,
+}
+
+fn default_opts(sock: str, tadd_bash: str) -> Opts {
+    Opts { cmd: "", file: "", sock: sock.clone(), tadd_bash: tadd_bash.clone(), json: false, keep: false }
+}
+
+fn default_tadd_bash() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TADD_BASH") {
+        .Some(v) => if v.is_empty() { home_tadd_bash() } else { v.trim() },
+        .None => home_tadd_bash(),
+    }
+}
+
+fn home_tadd_bash() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if h.is_empty() { "/usr/local/opt/tadd/tadd.bash" } else { std.path.join(h.trim(), ".local/opt/tadd/tadd.bash") },
+        .None => "/usr/local/opt/tadd/tadd.bash",
+    }
+}
+
+fn parse_args(args: Vec<str>, sock: str, tadd_bash: str) -> Result<Opts, Fail> {
+    let o = default_opts(sock, tadd_bash)
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--sock" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--sock needs a path"))
+            }
+            o.sock = args[i + 1].clone()
+            i += 2
+        } else if a == "--tadd-bash" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--tadd-bash needs a path"))
+            }
+            o.tadd_bash = args[i + 1].clone()
+            i += 2
+        } else if a == "--json" {
+            o.json = true
+            i += 1
+        } else if a == "--keep" {
+            o.keep = true
+            i += 1
+        } else if o.cmd.is_empty() {
+            o.cmd = a.clone()
+            i += 1
+        } else if o.file.is_empty() {
+            o.file = a.clone()
+            i += 1
+        } else {
+            return .Err(fail_msg("unexpected argument '$a'"))
+        }
+    }
+    .Ok(o)
+}
+
+fn read_file(path: str) -> Result<str, Fail> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .Err(fail_msg("cannot read $path")),
+        std.Malformed { .. } => .Err(fail_msg("$path is not valid UTF-8")),
+    }
+}
+
+fn write_rc(path: str, tadd_bash: str) -> Result<(), Fail> needs { std.sys.Fs } {
+    let text = "source ${tadd_bash}\n"
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_atomic(path.clone(), bytes)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(fail_msg("cannot write $path")),
+    }
+}
+
+fn ctx(e: Fail) -> Fail {
+    Fail { message: "bharness: ${e.message}" }
+}
+
+fn tmp_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.is_empty() { "/tmp" } else { v.trim() },
+        .None => "/tmp",
+    }
+}
+
+fn cmd_check(o: Opts) -> Result<str, Fail> needs { std.sys.Fs } {
+    if o.file.is_empty() {
+        return .Err(fail_msg("check needs a scenario file"))
+    }
+    let text: str = read_file(o.file.clone())?
+    let sc: Scenario = parse_scenario(text)?
+    let out = "ok: scenario '${sc.name}', ${sc.steps.len()} steps, session '${sc.session}' (${sc.cols}x${sc.rows}), timeout ${sc.timeout_ms} ms\n"
+    let idx: u64 = 0u64
+    for st in sc.steps {
+        out.push("  ${idx}. ${st.name}: ${st.cmd}\n")
+        idx += 1u64
+    }
+    .Ok(out)
+}
+
+fn cmd_run(o: Opts) -> Result<str, Fail> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Env } {
+    if o.file.is_empty() {
+        return .Err(fail_msg("run needs a scenario file"))
+    }
+    let text: str = match read_file(o.file.clone()) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(ctx(e)) }
+    }
+    let sc: Scenario = match parse_scenario(text) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(ctx(e)) }
+    }
+    let rc_path: str = std.path.join(tmp_dir(), "bharness-rc-${std.os.current_pid()}")
+    match write_rc(rc_path.clone(), o.tadd_bash.clone()) {
+        .Ok(_) => (),
+        .Err(e) => { return .Err(ctx(e)) }
+    }
+    let conn: Conn = match connect(o.sock.clone()) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(ctx(e)) }
+    }
+    // Recreate the session: kill a stale one, then start it with the OSC 133 shell.
+    let killed: Result<str, Fail> = kill_session(conn, sc.session.clone())
+    let _ = killed
+    let argv: Vec<str> = ["/bin/bash".clone(), "--noprofile".clone(), "--rcfile".clone(), rc_path.clone(), "-i".clone()].to_vec()
+    match new_session(conn, sc.session.clone(), sc.cols, sc.rows, argv) {
+        .Ok(_) => (),
+        .Err(e) => {
+            close(move conn)
+            return .Err(ctx(e))
+        }
+    }
+    match wait_prompt(conn, sc.session.clone(), 0u64, sc.timeout_ms) {
+        .Ok(_) => (),
+        .Err(e) => {
+            close(move conn)
+            return .Err(ctx(e))
+        }
+    }
+    let results = Vec.new<StepResult>()
+    for st in sc.steps {
+        let budget: u64 = if st.timeout_ms > 0u64 { st.timeout_ms } else { sc.timeout_ms }
+        match run_step(conn, sc.session.clone(), 0u64, st.cmd.clone(), budget) {
+            .Ok(d) => {
+                let output: str = match d.output {
+                    .Some(v) => v,
+                    .None => "",
+                }
+                let code: i64 = match d.exit_code {
+                    .Some(v) => v,
+                    .None => -1i64,
+                }
+                let dur: u64 = match d.duration_ms {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                results.push(check_step(st.clone(), output, code, dur))
+            }
+            .Err(e) => {
+                let failures = Vec.new<str>()
+                failures.push(e.message.clone())
+                results.push(StepResult { name: st.name.clone(), ok: false, failures: failures, exit_code: -1i64, duration_ms: 0u64, output: "" })
+            }
+        }
+    }
+    if !o.keep {
+        let killed: Result<str, Fail> = kill_session(conn, sc.session.clone())
+        let _ = killed
+    }
+    close(move conn)
+    let report: str = if o.json {
+        render_json(sc.clone(), results.clone())
+    } else {
+        render_report(sc.clone(), results.clone())
+    }
+    let passed: u64 = 0u64
+    for r in results {
+        if r.ok {
+            passed += 1u64
+        }
+    }
+    if passed == results.len() {
+        .Ok("${report}")
+    } else {
+        .Err(fail_msg("${report}"))
+    }
+}
+
+fn emit(text: str) -> u8 needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return 0u8
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args: Vec<str> = std.os.args()
+        let o: Opts = match parse_args(args, default_sock(), default_tadd_bash()) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bharness: ${e.message}")
+                return 2u8
+            }
+        }
+        if o.cmd == "help" || o.cmd == "--help" || o.cmd == "-h" {
+            return emit(USAGE)
+        }
+        if o.cmd == "--version" || o.cmd == "-V" {
+            return emit("bharness ${VERSION}\n")
+        }
+        if o.cmd.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        if o.cmd == "check" {
+            match cmd_check(o) {
+                .Ok(t) => return emit(t),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("bharness: ${e.message}")
+                    return 1u8
+                }
+            }
+        }
+        if o.cmd == "run" {
+            match cmd_run(o) {
+                .Ok(t) => return emit(t),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("${e.message}")
+                    return 1u8
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("bharness: unknown command '${o.cmd}' (try: bharness help)")
+        2u8
+    }
+}
+
+test "usage text names run and check" {
+    assert std.text.contains(USAGE, "bharness run FILE.toml")
+    assert std.text.contains(USAGE, "bharness check FILE.toml")
+}

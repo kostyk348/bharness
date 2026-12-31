@@ -1,0 +1,14 @@
+# Failing scenario: used by smoke.sh to prove that bharness reports failures.
+name = "failing"
+session = "bharness-smoke"
+timeout_ms = 10000
+
+[[step]]
+name = "wrong exit code"
+cmd = "true"
+exit = 1
+
+[[step]]
+name = "missing text"
+cmd = "echo actual"
+contains = "expected-text"
