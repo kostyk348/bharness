@@ -10,6 +10,12 @@
 
 `bharness` runs a list of shell commands inside a real terminal pane, reads the result from tadd's OSC 133 command-block journal (exit code, output, duration) and checks each step against expectations. One binary (Blood 0.0.28), one dependency (`pkg/toml`), zero Python.
 
+## Demo
+
+<p align="center"><img src="docs/demo.svg" alt="bharness terminal demo" width="100%"></p>
+
+<p align="center"><img src="docs/flow.svg" alt="bharness pipeline" width="100%"></p>
+
 ## Scenario format
 
 ```toml
