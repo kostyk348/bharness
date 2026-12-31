@@ -1,3 +1,9 @@
+<p align="center"><img src="docs/icon.svg" width="88" height="88" alt="bharness icon"></p>
+
+<p align="center"><img src="docs/banner.svg" alt="bharness" width="100%"></p>
+
+<p align="center"><img src="docs/badge-blood.svg" alt="Blood 0.0.28"> <img src="docs/badge-license.svg" alt="MITPA-1.3"> <img src="docs/badge-deps.svg" alt="pkg/toml"></p>
+
 # bharness
 
 **TOML scenario test runner for [tadd](https://github.com/kostyk348/tadd) terminal sessions, written in Blood.**

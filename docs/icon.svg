@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="96" height="96" role="img" aria-label="bharness">
+<title>bharness</title>
+<rect width="64" height="64" rx="14" fill="#070b10"/>
+<rect x="1.5" y="1.5" width="61" height="61" rx="13" fill="none" stroke="#1c2a38" stroke-width="3"/>
+<g fill="none" stroke="#5fd7ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="10" width="52" height="40" rx="6"/><path d="M14 24 L22 30 L14 36"/><path d="M28 36 L40 36"/><path d="M40 44 L46 50 L58 38"/></g>
+</svg>
