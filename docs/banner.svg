@@ -30,6 +30,6 @@
 <text x="152" y="256" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#5fd7ff">toml</text>
 <rect x="212" y="236" width="87" height="30" rx="15" fill="#0d141c" stroke="#5fd7ff" stroke-width="1.5"/>
 <text x="226" y="256" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#5fd7ff">testing</text>
-<text x="1216" y="292" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#7d92a3">v0.2.0</text>
+<text x="1216" y="292" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#7d92a3">v0.3.0</text>
 </g>
 </svg>
